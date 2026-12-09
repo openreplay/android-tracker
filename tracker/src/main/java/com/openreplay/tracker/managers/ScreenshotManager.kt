@@ -151,10 +151,11 @@ object ScreenshotManager {
     }
 
 
-    fun stop() {
+    /** [clearSanitized] false keeps masked views, for a new session on the same screens. */
+    fun stop(clearSanitized: Boolean = true) {
         screenShotJob?.cancel()
         terminate()
-        synchronized(sanitizedElements) {
+        if (clearSanitized) synchronized(sanitizedElements) {
             sanitizedElements.clear()
         }
         mainHandler = null

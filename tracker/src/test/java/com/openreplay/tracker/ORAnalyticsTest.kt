@@ -31,6 +31,10 @@ private class FakeIngest {
     /** Answers 413 to bodies over this size. */
     var limit: Int? = null
 
+    /** Holds the next send's completion in [deferred] instead of answering. */
+    var deferNext = false
+    var deferred: ((Int?) -> Unit)? = null
+
     val send: ORAnalyticsSend = { body, completion ->
         val limit = limit
         if (limit != null && body.size > limit) {
@@ -41,7 +45,12 @@ private class FakeIngest {
             val json: Map<String, Any?> = gson.fromJson(String(body), mapType)
             @Suppress("UNCHECKED_CAST")
             sent.add(json["data"] as Map<String, Any?>)
-            completion(status)
+            if (deferNext) {
+                deferNext = false
+                deferred = completion
+            } else {
+                completion(status)
+            }
         }
     }
 
@@ -86,6 +95,17 @@ class SquashUserActionsTest {
             )
         )
         assertEquals(listOf(mapOf("a" to 1), mapOf("a" to 1), mapOf("a" to 5)), out.map { it["payload"] })
+    }
+
+    @Test
+    fun `fractional increments stay fractional`() {
+        val out = squashUserActions(
+            listOf(
+                action("increment_property", mapOf("n" to 1)),
+                action("increment_property", mapOf("n" to java.math.BigDecimal("0.5"))),
+            )
+        )
+        assertEquals(mapOf("n" to 1.5), out.single()["payload"])
     }
 
     @Test
@@ -190,6 +210,19 @@ class ORAnalyticsBatcherTest {
         onQueue { batcher.start() }
         flush()
         assertEquals(listOf(listOf("a")), ingest.eventNames())
+    }
+
+    @Test
+    fun `stop sends what is queued even with a send in flight`() {
+        add("a")
+        ingest.deferNext = true
+        onQueue { batcher.flush() }
+        add("b")
+        onQueue { batcher.stop() }
+        ingest.deferred!!(200)
+        onQueue {}
+        onQueue {}
+        assertEquals(listOf(listOf("a"), listOf("b")), ingest.eventNames())
     }
 
     @Test
@@ -362,6 +395,7 @@ class ORAnalyticsKitTest {
     fun `reset cuts the queue and holds the rest for the next session`() {
         val switched = CountDownLatch(1)
         analytics.onReset = { switched.countDown() }
+        analytics.shouldSwitchSession = { it }
         analytics.attachStorage(stored)
         analytics.trackerStarted(holding = false)
         analytics.identify("alice")
@@ -378,8 +412,26 @@ class ORAnalyticsKitTest {
     }
 
     @Test
+    fun `reset marks the logout before a user ID can be set`() {
+        val calls = java.util.Collections.synchronizedList(mutableListOf<String>())
+        analytics.willReset = { calls.add("willReset") }
+        analytics.shouldSwitchSession = { ready ->
+            calls.add("decide $ready")
+            false
+        }
+        analytics.sendUserID = { calls.add("user $it") }
+        analytics.trackerStarted(holding = false)
+        analytics.reset()
+        assertEquals("reset() marks the logout before it returns", "willReset", calls.first())
+        analytics.identify("bob")
+        analytics.read {}
+        assertEquals(listOf("willReset", "decide true", "user bob"), calls.toList())
+    }
+
+    @Test
     fun `reset during a cold start does not end the session`() {
         analytics.onReset = { throw AssertionError("a cold session is not ended") }
+        analytics.shouldSwitchSession = { it }
         analytics.attachStorage(stored)
         analytics.hold()
         analytics.trackerStarted(holding = true)

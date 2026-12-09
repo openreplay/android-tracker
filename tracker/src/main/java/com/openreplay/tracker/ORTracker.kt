@@ -9,8 +9,6 @@ import android.content.IntentFilter
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
-import android.os.Handler
-import android.os.Looper
 import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.View
@@ -110,15 +108,22 @@ object OpenReplay {
      * web tracker's `tracker.analytics`.
      */
     val analytics: ORAnalytics = ORAnalytics().apply {
-        onReset = { Handler(Looper.getMainLooper()).post { newSessionAfterLogout() } }
+        willReset = { beginLogout() }
+        shouldSwitchSession = { analyticsReady -> decideLogout(analyticsReady) }
+        // Off the analytics thread: MessageCollector.stop() waits for its executor.
+        onReset = { CoroutineScope(Dispatchers.IO).launch { newSessionAfterLogout() } }
         sendUserID = { sendUserIDMessage(it) }
     }
 
-    // Set while a logout moves recording to a new session; a user ID set meanwhile
-    // belongs to the new one.
+    // Logout (`analytics.reset()`): from the reset until the new session starts (or the reset
+    // turns out not to end one), user IDs are held for the new session. Guarded by logoutLock,
+    // which may be taken inside sessionLock but never the other way round.
     private val logoutLock = Any()
-    private var loggingOut = false // guarded by logoutLock
-    private var userIDAfterLogout: String? = null // guarded by logoutLock
+    private var pendingResets = 0 // reset() calls whose analytics side has not decided yet
+    private var switchingSession = false // between a logout's session end and the new session
+    private var userIDAfterLogout: String? = null
+    private var sessionNumber = 0 // bumped by every session start
+    private var logoutSessionNumber = 0
 
 
     fun start(context: Context, projectKey: String, options: OROptions, onStarted: () -> Unit) {
@@ -262,6 +267,7 @@ object OpenReplay {
                     if (sessionResponse == null) {
                         // Callbacks stay queued for the next attempt (next network change).
                         DebugUtils.error("Openreplay: no response from /start request")
+                        sessionStartFinished(started = false)
                         return@create
                     }
 
@@ -292,7 +298,7 @@ object OpenReplay {
                     pendingOnStarted.toList().also { pendingOnStarted.clear() }
                 }
                 callbacks.forEach { it() }
-                finishLogout()
+                sessionStartFinished(started = true)
             }
         }
     }
@@ -362,6 +368,7 @@ object OpenReplay {
                 isSessionStarting = false
                 if (sessionResponse == null) {
                     DebugUtils.error("Openreplay: no response from /start request")
+                    sessionStartFinished(started = false)
                     return@create
                 }
                 ConditionsManager.getConditions()
@@ -387,11 +394,13 @@ object OpenReplay {
                 }
 
                 isSessionStarted = true
-                analytics.trackerStarted(holding = true)
+                // triggerRecording() may already have run and cleared bufferingMode
+                analytics.trackerStarted(holding = bufferingMode)
                 pendingOnStarted.toList().also { pendingOnStarted.clear() }
             }
             onStarted()
             callbacks.forEach { it() }
+            sessionStartFinished(started = true)
         }
     }
 
@@ -612,7 +621,7 @@ object OpenReplay {
 
     private fun sendUserIDMessage(userID: String) {
         synchronized(logoutLock) {
-            if (loggingOut) {
+            if (pendingResets > 0 || switchingSession) {
                 userIDAfterLogout = userID
                 return
             }
@@ -620,31 +629,81 @@ object OpenReplay {
         MessageCollector.sendMessage(ORMobileUserID(id = userID))
     }
 
+    // `analytics.reset()` is a logout, and the backend attributes events to the session's
+    // user. What was queued so far goes out with this session; the rest of the run is
+    // recorded as a new, anonymous one.
+
+    /** Synchronous with reset(), so a user ID set right after it waits. */
+    private fun beginLogout() {
+        synchronized(logoutLock) {
+            if (pendingResets == 0 && !switchingSession) logoutSessionNumber = sessionNumber
+            pendingResets++
+        }
+    }
+
     /**
-     * `analytics.reset()` is a logout, and the backend attributes events to the session's
-     * user. What was queued so far has gone out with this session; the rest of the run is
-     * recorded as a new, anonymous one.
+     * On the analytics thread, before the cut is sent. [analyticsReady] is false when
+     * analytics is not sending (stopped, or a cold start).
+     */
+    private fun decideLogout(analyticsReady: Boolean): Boolean {
+        val running = synchronized(sessionLock) { isSessionStarted }
+        val switching: Boolean
+        val userID = synchronized(logoutLock) {
+            pendingResets--
+            switching = analyticsReady && running && !bufferingMode && appContext != null &&
+                !switchingSession && logoutSessionNumber == sessionNumber
+            if (switching) switchingSession = true
+            takeUserIDAfterLogout()
+        }
+        userID?.let { MessageCollector.sendMessage(ORMobileUserID(id = it)) }
+        return switching
+    }
+
+    /**
+     * Once the cut has been sent. Ends the session and starts a new one, keeping what
+     * outlives a session: lifecycle and network callbacks, gesture detectors, masked views
+     * and listeners (their start() is idempotent).
      */
     private fun newSessionAfterLogout() {
         val context = appContext
-        val key = projectKey
         val running = synchronized(sessionLock) { isSessionStarted }
-        if (!running || bufferingMode || context == null || key == null) {
+        val sameSession: Boolean
+        val userID = synchronized(logoutLock) {
+            // The app stopped or restarted the tracker meanwhile: this user's session is over.
+            sameSession = running && context != null && logoutSessionNumber == sessionNumber
+            if (!sameSession) switchingSession = false
+            takeUserIDAfterLogout()
+        }
+        if (!sameSession) {
             analytics.release()
+            userID?.let { MessageCollector.sendMessage(ORMobileUserID(id = it)) }
             return
         }
-        synchronized(logoutLock) { loggingOut = true }
-        val activity = lifecycleManager?.currentActivity
-        stop()
-        start(activity ?: context, key, options) {}
+        synchronized(sessionLock) {
+            ScreenshotManager.stop(clearSanitized = false)
+            MessageCollector.stop()
+            SessionRequest.clear()
+            isSessionStarted = false
+            isSessionStarting = false
+            sessionGeneration++
+        }
+        analytics.trackerStopped()
+        startSession(noOpOnStarted)
     }
 
-    private fun finishLogout() {
+    private fun sessionStartFinished(started: Boolean) {
         val userID = synchronized(logoutLock) {
-            loggingOut = false
-            userIDAfterLogout.also { userIDAfterLogout = null }
+            if (started) sessionNumber++
+            switchingSession = false
+            takeUserIDAfterLogout()
         }
-        if (userID != null) MessageCollector.sendMessage(ORMobileUserID(id = userID))
+        userID?.let { MessageCollector.sendMessage(ORMobileUserID(id = it)) }
+    }
+
+    /** Under logoutLock: the held user ID, once no logout is in progress. */
+    private fun takeUserIDAfterLogout(): String? {
+        if (pendingResets > 0 || switchingSession) return null
+        return userIDAfterLogout.also { userIDAfterLogout = null }
     }
 
     fun setMetadata(key: String, value: String) {

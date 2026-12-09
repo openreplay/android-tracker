@@ -112,9 +112,12 @@ internal class ORAnalyticsBatcher(
         timer = null
         running = false
         val id = ++runId
-        if (inFlight || holding || pending.isEmpty()) return
-        inFlight = true
-        sendLoop(pending, { runId == id && !holding }) { endFlight() }
+        // A send in flight ends after its current batch; the rest goes out after it.
+        whenIdle {
+            if (runId != id || holding || pending.isEmpty()) return@whenIdle
+            inFlight = true
+            sendLoop(pending, { runId == id && !holding }) { endFlight() }
+        }
     }
 
     /**
@@ -312,9 +315,6 @@ private fun payloadOf(action: ORAnalyticsItem): Map<String, Any?> =
 private fun addNumbers(a: Any?, b: Any?): Number {
     val l = a as? Number ?: 0
     val r = b as? Number ?: 0
-    return if (l is Double || l is Float || r is Double || r is Float) {
-        l.toDouble() + r.toDouble()
-    } else {
-        l.toLong() + r.toLong()
-    }
+    fun Number.isWhole() = this is Int || this is Long || this is Short || this is Byte
+    return if (l.isWhole() && r.isWhole()) l.toLong() + r.toLong() else l.toDouble() + r.toDouble()
 }

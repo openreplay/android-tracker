@@ -63,7 +63,16 @@ class ORAnalytics internal constructor(
     /** The identified user and their profile properties. */
     val people = ORAnalyticsPeople(this)
 
-    /** The tracker's part of [reset]: moving recording to a new session. Called on [executor]. */
+    /** Called on the caller's thread when [reset] is called, before anything else can set a user ID. */
+    internal var willReset: (() -> Unit)? = null
+
+    /**
+     * Called on [executor]: whether [reset] ends the running session. The argument is false
+     * when nothing is being sent (stopped, or a cold start).
+     */
+    internal var shouldSwitchSession: ((Boolean) -> Boolean)? = null
+
+    /** The tracker's part of [reset]: moving recording to a new session. Called on [executor] once the cut is sent. */
     internal var onReset: (() -> Unit)? = null
 
     /** How [identify] sets the session's user ID. */
@@ -87,16 +96,21 @@ class ORAnalytics internal constructor(
      * what was queued so far goes out with it, and the rest of the run is recorded as a new,
      * anonymous session.
      */
-    fun reset() = onQueue {
-        people.resetOnQueue(hard = true)
-        events.resetOnQueue()
-        val switchSession = onReset
-        // Not recording (stopped, or a cold start): there is no session of this user to end,
-        // and the queue waits for the next one.
-        if (switchSession == null || !batcher.running || batcher.holding) {
-            batcher.flush()
-        } else {
-            batcher.sendQueuedAndHold(switchSession)
+    fun reset() {
+        willReset?.invoke()
+        onQueue {
+            people.resetOnQueue(hard = true)
+            events.resetOnQueue()
+            // Asked every time: the tracker counts the resets it is waiting on. Not recording
+            // (stopped, or a cold start): there is no session of this user to end, and the
+            // queue waits for the next one.
+            val switching = shouldSwitchSession?.invoke(batcher.running && !batcher.holding) ?: false
+            val switchSession = onReset
+            if (switching && switchSession != null) {
+                batcher.sendQueuedAndHold(switchSession)
+            } else {
+                batcher.flush()
+            }
         }
     }
 
@@ -350,25 +364,38 @@ internal fun cleanProperties(properties: Map<String, Any?>?, drop: Set<String> =
     if (properties == null) return emptyMap()
     val out = LinkedHashMap<String, Any?>()
     for ((key, value) in properties) {
-        if (key.isNotEmpty() && key !in drop) out[key] = jsonSafe(value)
+        if (key.isNotEmpty() && key !in drop) out[key] = jsonSafe(value, 0)
     }
     return out
 }
 
+/** Deeper values (or a map that contains itself) are sent as null. */
+private const val MAX_DEPTH = 32
+
 /** A value that will encode: anything else would fail the whole batch. */
-internal fun jsonSafe(value: Any?): Any? = when (value) {
-    null, is String, is Boolean -> value
-    is Double -> if (value.isFinite()) value else value.toString()
-    is Float -> if (value.isFinite()) value else value.toString()
-    is Int, is Long, is Short, is Byte -> value
-    is Number -> value.toString().toBigDecimalOrNull() ?: value.toString()
-    is Map<*, *> -> LinkedHashMap<String, Any?>().apply {
-        value.forEach { (k, v) -> put(k.toString(), jsonSafe(v)) }
+internal fun jsonSafe(value: Any?, depth: Int): Any? {
+    if (depth > MAX_DEPTH) return null
+    val next = depth + 1
+    return when (value) {
+        null, is String, is Boolean -> value
+        is Double -> if (value.isFinite()) value else value.toString()
+        is Float -> if (value.isFinite()) value else value.toString()
+        is Int, is Long, is Short, is Byte -> value
+        is Number -> value.toString().toBigDecimalOrNull() ?: value.toString()
+        is Map<*, *> -> LinkedHashMap<String, Any?>().apply {
+            value.forEach { (k, v) -> put(k.toString(), jsonSafe(v, next)) }
+        }
+        is Iterable<*> -> value.map { jsonSafe(it, next) }
+        is Array<*> -> value.map { jsonSafe(it, next) }
+        is IntArray -> value.toList()
+        is LongArray -> value.toList()
+        is DoubleArray -> value.map { jsonSafe(it, next) }
+        is FloatArray -> value.map { jsonSafe(it, next) }
+        is BooleanArray -> value.toList()
+        // Same form as the web SDK's JSON.stringify(new Date())
+        is Date -> SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US)
+            .apply { timeZone = TimeZone.getTimeZone("UTC") }
+            .format(value)
+        else -> value.toString()
     }
-    is Iterable<*> -> value.map(::jsonSafe)
-    is Array<*> -> value.map(::jsonSafe)
-    is Date -> SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
-        .apply { timeZone = TimeZone.getTimeZone("UTC") }
-        .format(value)
-    else -> value.toString()
 }
