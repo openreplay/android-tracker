@@ -14,7 +14,7 @@ OpenReplay Android Tracker — an Android SDK (`:tracker`) for session replay + 
   - `./gradlew :tracker:assembleRelease` — build the AAR
   - `./gradlew :tracker:publishToMavenLocal` — publish locally for consumer testing
   - `./gradlew :tracker:test` / `:tracker:connectedAndroidTest` — unit and instrumented tests
-  - Single JUnit test: `./gradlew :tracker:test --tests "com.openreplay.tracker.MyTest.myMethod"`
+  - Single JUnit test: `./gradlew :tracker:testDebugUnitTest --tests "com.openreplay.tracker.MyTest.myMethod"` (`:tracker:test` rejects `--tests`)
 - Dependencies live in `gradle/libs.versions.toml` (version catalog). Add new libs there, never inline in the module `build.gradle.kts`.
 
 ## Credentials (sample app only)
@@ -43,7 +43,7 @@ The public surface is the `OpenReplay` Kotlin `object` (singleton) in `tracker/s
 **Product analytics** (`tracker/.../analytics/ORAnalytics*.kt`, `OpenReplay.analytics`):
 - Port of the web tracker's `tracker.analytics` by way of the Flutter and iOS SDKs: `track` with super properties (`events.register/registerOnce/unregister`), `identify` and `people.set/setOnce/increment`. Same JSON payload as the web SDK, sent to `/v1/sdk/i` under the replay session's token.
 - All state lives on one single-thread `ScheduledExecutorService`; public methods post to it. `ORAnalyticsBatcher` sends one batch at a time, requeues failures at the front, halves the body on 413 and holds everything during a cold start (`hold()` / `release()`).
-- `analytics.reset()` is logout: it sends what is queued under the current session, then `OpenReplay.newSessionAfterLogout()` ends the session and starts a new anonymous one (new `userUUID`). It does not go through `stop()`/`start()`: lifecycle and network callbacks, gesture detectors and masked views stay, only screenshots, `MessageCollector` and the `/start` cache are reset. User IDs set from the `reset()` call until the new session starts go to the new session (`logoutLock` state; taken inside `sessionLock`, never the reverse).
+- `analytics.reset()` is logout: it sends what is queued under the current session, then `OpenReplay.newSessionAfterLogout()` ends the session and starts a new anonymous one (new `userUUID`). It does not go through `stop()`/`start()`: lifecycle and network callbacks, gesture detectors and masked views stay, only screenshots, `MessageCollector` and the `/start` cache are reset. While paused (`inBackground`, between `pause()` and `resume()`) it only ends the session and `resume()` starts the new one; a `/start` that completes while paused pauses capture right away, and no first frame is taken. User IDs set from the `reset()` call until the new session starts go to the new session (`logoutLock` state; taken inside `sessionLock`, never the reverse).
 - Not to be confused with `listeners/Analytics` (touch, input and view events of the replay).
 
 **Listeners** (`tracker/.../listeners/`):

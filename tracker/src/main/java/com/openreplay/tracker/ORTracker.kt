@@ -101,6 +101,8 @@ object OpenReplay {
     // tracker was torn down (lifecycle callbacks gone) and must not start anything.
     @Volatile
     private var sessionGeneration = 0
+    // Between pause() and resume(): capture stays paused, even for a session that starts meanwhile.
+    private var inBackground = false // guarded by sessionLock
     private val sessionLock = Any()
 
     /**
@@ -254,7 +256,7 @@ object OpenReplay {
                 )
                 // Capture the first frame at the session start instant, before the
                 // /start round trip, so the replay isn't blank until the response.
-                ScreenshotManager.captureFirstFrame(context, sessionStartTs)
+                if (!inBackground) ScreenshotManager.captureFirstFrame(context, sessionStartTs)
             }
             val activityContext = lifecycleManager?.currentActivity
             val generation = sessionGeneration
@@ -294,6 +296,7 @@ object OpenReplay {
 
                     isSessionStarted = true
                     analytics.trackerStarted(holding = false)
+                    if (inBackground) pauseCapture()
                     startOnStarted = null
                     pendingOnStarted.toList().also { pendingOnStarted.clear() }
                 }
@@ -463,6 +466,7 @@ object OpenReplay {
      */
     fun pause() {
         synchronized(sessionLock) {
+            inBackground = true
             if (!isSessionStarted) {
                 if (options.debugLogs) {
                     DebugUtils.log("Cannot pause - session not started")
@@ -473,19 +477,20 @@ object OpenReplay {
             if (options.debugLogs) {
                 DebugUtils.log("Pausing OpenReplay tracker")
             }
-            
-            // Pause components without destroying them
-            ScreenshotManager.stop()
-            Analytics.stop()
-            LogsListener.stop()
-            appContext?.let {
-                PerformanceListener.getInstance(it).stop()
-            }
-            MessageCollector.pause()
-            analytics.flush()
-            
-            // Note: We keep lifecycle manager, network callbacks, and session active
+            pauseCapture()
         }
+    }
+
+    /** Under sessionLock. Pauses capture without destroying it; the session stays active. */
+    private fun pauseCapture() {
+        ScreenshotManager.stop()
+        Analytics.stop()
+        LogsListener.stop()
+        appContext?.let {
+            PerformanceListener.getInstance(it).stop()
+        }
+        MessageCollector.pause()
+        analytics.flush()
     }
     
     /**
@@ -494,6 +499,7 @@ object OpenReplay {
      */
     fun resume() {
         synchronized(sessionLock) {
+            inBackground = false
             if (!isSessionStarted) {
                 // If session was never started, start it now
                 if (options.debugLogs) {
@@ -679,16 +685,18 @@ object OpenReplay {
             userID?.let { MessageCollector.sendMessage(ORMobileUserID(id = it)) }
             return
         }
-        synchronized(sessionLock) {
+        val startNow = synchronized(sessionLock) {
             ScreenshotManager.stop(clearSanitized = false)
             MessageCollector.stop()
             SessionRequest.clear()
             isSessionStarted = false
             isSessionStarting = false
             sessionGeneration++
+            analytics.trackerStopped()
+            // In the background, resume() starts the new session.
+            !inBackground
         }
-        analytics.trackerStopped()
-        startSession(noOpOnStarted)
+        if (startNow) startSession(noOpOnStarted)
     }
 
     private fun sessionStartFinished(started: Boolean) {

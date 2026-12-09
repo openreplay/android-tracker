@@ -181,8 +181,10 @@ analytics.reset() // on logout
 
 `reset()` ends the running session, because the backend attributes events to the session's
 user: what was recorded until then goes out with it, and the rest of the run is recorded as a
-new, anonymous session with a new device id. Profiles are deleted from the dashboard; the SDK
-cannot delete them.
+new, anonymous session with a new device id. In the background the new session starts when the
+app returns to the foreground. It doesn't call `start()`'s `onStarted`, so read
+`OpenReplay.getSessionID()` again if you keep the session id. Profiles are deleted from the
+dashboard; the SDK cannot delete them.
 
 `email`, `name`, `first_name`, `last_name`, `phone` and `avatar` fill the profile's fields;
 other keys become custom properties. Profile changes need an identified user, so call

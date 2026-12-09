@@ -308,7 +308,7 @@ class ORAnalyticsKitTest {
         analytics.events.registerOnce(mapOf("b" to 9, "d" to 4))
         analytics.events.unregister(listOf("a"))
         analytics.attachStorage(stored)
-        val expected = mapOf("b" to 2L, "c" to 3, "d" to 4)
+        val expected = mapOf<String, Any?>("b" to 2L, "c" to 3, "d" to 4)
         assertEquals(expected, analytics.events.superProperties)
         assertEquals(mapOf("b" to 2L, "c" to 3L, "d" to 4L), gson.fromJson<Map<String, Any?>>(stored.value, mapType))
     }
