@@ -34,11 +34,17 @@ The public surface is the `OpenReplay` Kotlin `object` (singleton) in `tracker/s
 - Crash safety: `checkForLateMessages()` reads `cacheDir/lateMessages.dat` on startup and POSTs to `/v1/mobile/late`. `MessageCollector` writes buffered bytes there so a crash in the prior run is recoverable on next launch.
 
 **Managers** (`tracker/.../managers/`):
-- `NetworkManager` — single HTTP client; endpoints are `/v1/mobile/{start,i,late,images,conditions}` with gzip. Initialized once with the app context.
+- `NetworkManager` — single HTTP client; endpoints are `/v1/mobile/{start,i,late,images,conditions}` and `/v1/sdk/i` (product analytics, JSON) with gzip. Initialized once with the app context.
 - `MessageCollector` — batches binary `ORMessage`s up to `maxMessagesSize`, schedules flushes on a `ScheduledExecutorService`, supports `pause/resume/cycleBuffer/syncBuffers`. This is also the path that backs `lateMessages.dat`.
 - `ScreenshotManager` — captures the activity window via `PixelCopy` at the FPS/resolution returned by `getCaptureSettings(fps, RecordingQuality)`, encodes JPEG (quality 40/50/60, matching iOS), and batches frames into archives. Archive format follows `framesSupport` from the `/start` response: `true` → gzipped length-prefixed `[ts u64 LE][size u32 LE][jpeg]` records named `<sid>-<lastTs>.gz`, uploaded with a `type=frames` form field; `false` → legacy `.tar.gz` of `<firstTs>_1_<ts>.jpeg`. Encoding/naming lives in `ScreenshotArchiveFormat` (pure JVM, unit-tested). Maintains a list of "sanitized" views and overlays a cross-stripe paint over them before sending.
 - `ConditionsManager` — server-driven conditions fetched from `/v1/mobile/conditions`; used with `coldStart`/`triggerRecording`.
 - `UserDefaults`, `DebugUtils`, `MessageHandler` — persistence, logging, and the dispatcher for raw `sendMessage(type, msg)`.
+
+**Product analytics** (`tracker/.../analytics/ORAnalytics*.kt`, `OpenReplay.analytics`):
+- Port of the web tracker's `tracker.analytics` by way of the Flutter and iOS SDKs: `track` with super properties (`events.register/registerOnce/unregister`), `identify` and `people.set/setOnce/increment`. Same JSON payload as the web SDK, sent to `/v1/sdk/i` under the replay session's token.
+- All state lives on one single-thread `ScheduledExecutorService`; public methods post to it. `ORAnalyticsBatcher` sends one batch at a time, requeues failures at the front, halves the body on 413 and holds everything during a cold start (`hold()` / `release()`).
+- `analytics.reset()` is logout: it sends what is queued under the current session, then `OpenReplay` stops and restarts recording as a new anonymous session (new `userUUID`). A `setUserID` during that switch goes to the new session.
+- Not to be confused with `listeners/Analytics` (touch, input and view events of the replay).
 
 **Listeners** (`tracker/.../listeners/`):
 - `Analytics` — touch/gesture capture and **automatic EditText discovery**: when an activity is shown, all `EditText`s are auto-wired with `trackTextInput()`. Label resolution order is hint → contentDescription → resource id. Password input types (`TYPE_TEXT_VARIATION_PASSWORD`, `WEB_PASSWORD`, `NUMBER_VARIATION_PASSWORD`) are auto-masked. Opt-out per-view via the `View.excludeFromTracking()` extension; manual override via `View.trackTextInput(label, masked)`.

@@ -29,6 +29,7 @@ object NetworkManager {
     private const val LATE_URL = "/v1/mobile/late"
     private const val IMAGES_URL = "/v1/mobile/images"
     private const val CONDITIONS = "/v1/mobile/conditions"
+    private const val ANALYTICS_URL = "/v1/sdk/i"
     
     // Network configuration
     private const val THREAD_STATS_TAG = 1000
@@ -290,6 +291,48 @@ object NetworkManager {
             } finally {
                 request?.disconnect()
             }
+        }
+    }
+
+    /**
+     * Sends a product analytics batch (JSON). Reports the HTTP status, or null when there is
+     * no session yet or no response, so the batch is kept. The completion runs on an IO thread.
+     */
+    fun sendAnalytics(body: ByteArray, completion: (Int?) -> Unit) {
+        val token = this.token
+        if (writeToFile || token == null) {
+            completion(null)
+            return
+        }
+        networkScope.launch {
+            if (!isNetworkAvailable()) {
+                completion(null)
+                return@launch
+            }
+            val compressed = try {
+                compressData(body)
+            } catch (e: Exception) {
+                null
+            }
+            val headers = mutableMapOf(
+                "Authorization" to "Bearer $token",
+                "Content-Type" to "application/json",
+            )
+            if (compressed != null) headers["Content-Encoding"] = "gzip"
+            var request: HttpURLConnection? = null
+            val status = try {
+                val connection = createRequest("POST", ANALYTICS_URL, body = compressed ?: body, headers = headers)
+                request = connection
+                connection.responseCode.also { code ->
+                    if (code !in 200..299) DebugUtils.error("analytics $code: ${readErrorStream(connection)}")
+                }
+            } catch (e: Exception) {
+                DebugUtils.error("analytics send failed: ${e.message}")
+                null
+            } finally {
+                request?.disconnect()
+            }
+            completion(status)
         }
     }
 

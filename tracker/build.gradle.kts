@@ -42,6 +42,11 @@ android {
     buildFeatures {
         compose = true
     }
+
+    // android.util.Log (DebugUtils) returns defaults in JVM unit tests instead of throwing.
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
 }
 
 dependencies {
@@ -78,7 +83,7 @@ afterEvaluate {
                 from(components["release"])
                 groupId = "com.openreplay.tracker"
                 artifactId = "openreplay"
-                version = "1.1.4"
+                version = "1.1.18"
             }
         }
     }
