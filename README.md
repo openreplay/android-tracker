@@ -157,3 +157,37 @@ OpenReplay.event("dialog_submitted", mapOf("action" to "confirm"))
 ```
 
 **Result:** You get complete behavioral analytics and interaction data, which is often more valuable than screenshots for understanding user actions.
+
+## Product analytics
+
+`OpenReplay.analytics` has the same API as the web tracker's `tracker.analytics`: custom events
+with super properties, and user profiles. They are sent to `/v1/sdk/i` under the current
+session's token. Calls made before `start()` are queued until the session is running.
+
+```kotlin
+val analytics = OpenReplay.analytics
+
+analytics.identify("user-42") // also sets the session's user ID
+analytics.people.set(mapOf("email" to "ada@example.com", "plan" to "pro"))
+analytics.people.setOnce(mapOf("signup_source" to "ad"))
+analytics.people.increment("logins")
+
+// Added to every event and kept across app launches.
+analytics.events.register(mapOf("app_flavor" to "beta"))
+analytics.track("purchase", mapOf("sku" to "x1", "price" to 9.5))
+
+analytics.reset() // on logout
+```
+
+`reset()` ends the running session, because the backend attributes events to the session's
+user: what was recorded until then goes out with it, and the rest of the run is recorded as a
+new, anonymous session with a new device id. In the background the new session starts when the
+app returns to the foreground. It doesn't call `start()`'s `onStarted`, so read
+`OpenReplay.getSessionID()` again if you keep the session id. Profiles are deleted from the
+dashboard; the SDK cannot delete them.
+
+`email`, `name`, `first_name`, `last_name`, `phone` and `avatar` fill the profile's fields;
+other keys become custom properties. Profile changes need an identified user, so call
+`identify()` or `setUserID()` first. `setUserID()` replaces `/` with `_`, as the web tracker
+does, so the session and the profile share one id. `event()` stays a replay event; use
+`track()` for product analytics.
