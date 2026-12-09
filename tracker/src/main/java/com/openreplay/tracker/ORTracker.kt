@@ -610,6 +610,9 @@ object OpenReplay {
             pendingOnStarted.clear()
             startOnStarted = null
             sessionGeneration++
+            // The next start()'s LifecycleManager may never call resume() for an activity
+            // that has already started.
+            inBackground = false
         }
     }
 
