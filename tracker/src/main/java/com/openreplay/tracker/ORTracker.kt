@@ -483,7 +483,7 @@ object OpenReplay {
 
     /** Under sessionLock. Pauses capture without destroying it; the session stays active. */
     private fun pauseCapture() {
-        ScreenshotManager.stop()
+        ScreenshotManager.stop(clearSanitized = false)
         Analytics.stop()
         LogsListener.stop()
         appContext?.let {
